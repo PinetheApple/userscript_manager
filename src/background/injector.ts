@@ -1,8 +1,27 @@
-import { scripting } from '../shared/browser-api';
+import { scripting, userScripts } from '../shared/browser-api';
 import { EXTENSION_VERSION } from '../shared/constants';
 import type { IUserScript, TGrantType } from '../shared/types';
 
+const GM_PARAMS = [
+  'GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_listValues',
+  'GM_xmlhttpRequest', 'GM_addStyle', 'GM_info', 'console',
+];
+
+type TUserScriptBody = (...args: unknown[]) => void;
+
 export async function injectScript(tabId: number, script: IUserScript): Promise<void> {
+  // The USER_SCRIPT world ignores the page CSP, so pages that forbid eval (e.g. GitHub) still work.
+  if (userScripts.isAvailable()) {
+    const results = await userScripts.execute({
+      target: { tabId },
+      world: 'USER_SCRIPT',
+      js: [{ code: buildUserScriptSource(script) }],
+    });
+    const failure = results.find(result => result.error);
+    if (failure?.error) throw new Error(failure.error);
+    return;
+  }
+
   await scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
@@ -16,6 +35,14 @@ export async function injectScript(tabId: number, script: IUserScript): Promise<
     func: runUserScript,
     args: [script.code, script.id],
   });
+}
+
+function buildUserScriptSource(script: IUserScript): string {
+  const polyfillArgs = JSON.stringify([script.id, script.grants, script.name, script.version]);
+  return [
+    `(${installGMPolyfill.toString()}).apply(null, ${polyfillArgs});`,
+    `(${runUserScript.toString()})(function (${GM_PARAMS.join(', ')}) {\n${script.code}\n}, ${JSON.stringify(script.id)});`,
+  ].join('\n');
 }
 
 function installGMPolyfill(
@@ -80,7 +107,7 @@ function installGMPolyfill(
   };
 }
 
-function runUserScript(code: string, scriptId: string) {
+function runUserScript(code: string | TUserScriptBody, scriptId: string) {
   const _nativeError = console.error.bind(console);
 
   try {
@@ -106,11 +133,15 @@ function runUserScript(code: string, scriptId: string) {
       error: (...args: unknown[]) => { _err(...args);  post('error', args); },
     };
 
-    new Function(
-      'GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_listValues',
-      'GM_xmlhttpRequest', 'GM_addStyle', 'GM_info', 'console',
-      code
-    )(
+    const body = typeof code === 'function'
+      ? code
+      : new Function(
+        'GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_listValues',
+        'GM_xmlhttpRequest', 'GM_addStyle', 'GM_info', 'console',
+        code
+      );
+
+    body(
       GM_getValue, GM_setValue, GM_deleteValue, GM_listValues,
       GM_xmlhttpRequest, GM_addStyle, GM_info, scriptConsole
     );

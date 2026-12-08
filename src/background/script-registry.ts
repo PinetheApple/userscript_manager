@@ -1,5 +1,6 @@
 import { storage } from '../shared/browser-api';
 import { STORAGE_KEYS } from '../shared/constants';
+import { withConnects } from '../shared/metadata-parser';
 import type { IUserScript } from '../shared/types';
 
 function generateId(): string {
@@ -10,7 +11,7 @@ export async function getAllScripts(): Promise<IUserScript[]> {
   const result = await storage.local.get(STORAGE_KEYS.SCRIPTS);
   const scripts = result[STORAGE_KEYS.SCRIPTS];
   if (!Array.isArray(scripts)) return [];
-  return scripts as IUserScript[];
+  return (scripts as IUserScript[]).map(withConnects);
 }
 
 export async function getScript(id: string): Promise<IUserScript | null> {

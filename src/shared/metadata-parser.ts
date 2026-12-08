@@ -1,4 +1,4 @@
-import type { TGrantType, TRunAt } from './types';
+import type { IUserScript, TGrantType, TRunAt } from './types';
 
 export interface IParsedMetadata {
   name: string;
@@ -8,6 +8,7 @@ export interface IParsedMetadata {
   matchPatterns: string[];
   excludePatterns: string[];
   grants: TGrantType[];
+  connects: string[];
   runAt: TRunAt;
 }
 
@@ -36,6 +37,7 @@ export function parseMetadata(code: string): IParsedMetadata {
     matchPatterns: [],
     excludePatterns: [],
     grants: [],
+    connects: [],
     runAt: 'document-idle',
   };
 
@@ -74,6 +76,9 @@ export function parseMetadata(code: string): IParsedMetadata {
           result.grants.push(value as TGrantType);
         }
         break;
+      case 'connect':
+        if (value) result.connects.push(value);
+        break;
       case 'run-at':
       case 'runat': {
         const mapped = RUN_AT_MAP[value];
@@ -84,6 +89,12 @@ export function parseMetadata(code: string): IParsedMetadata {
   }
 
   return result;
+}
+
+/** Scripts stored before @connect support lack `connects`; recover it from their header so it is enforced and kept on save. */
+export function withConnects(script: IUserScript): IUserScript {
+  if (Array.isArray(script.connects)) return script;
+  return { ...script, connects: parseMetadata(script.code ?? '').connects };
 }
 
 /** Returns everything after the ==/UserScript== closing tag, trimmed. */
@@ -117,6 +128,9 @@ export function serializeMetadata(meta: IParsedMetadata): string {
   }
   for (const grant of meta.grants) {
     lines.push(`// @grant        ${grant}`);
+  }
+  for (const host of meta.connects) {
+    lines.push(`// @connect      ${host}`);
   }
   if (meta.runAt !== 'document-idle') {
     lines.push(`// @run-at       ${meta.runAt}`);

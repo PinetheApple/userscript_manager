@@ -1,10 +1,13 @@
-import { storage, action, sidePanel, tabs } from '../shared/browser-api';
+import { storage, action, sidePanel, tabs, runtime, type IUserScriptMessageSender } from '../shared/browser-api';
 import { STORAGE_KEYS } from '../shared/constants';
 import { urlMatchesScript } from '../shared/url-matcher';
-import type { TContentToSWMessage, IAppSettings, IUserScript, TViewMode, IConsoleEntry } from '../shared/types';
+import type {
+  IAppSettings, IUserScript, TViewMode, IConsoleEntry, TInjectionWorld, TScriptMessage,
+} from '../shared/types';
 import { getAllScripts, setScriptError, updateScript } from './script-registry';
-import { handleGMCall } from './gm-handler';
-import { injectScript } from './injector';
+import { dispatchGMCall, verifyScriptSender } from './gm-dispatch';
+import { forgetTabInjections, trackInjection } from './injection-registry';
+import { injectScript, selectInjectionWorld, type IInjectionTarget } from './injector';
 
 let cachedViewMode: TViewMode = 'popup';
 
@@ -64,66 +67,90 @@ action.onClicked.addListener((tab) => {
 
 // ── Message routing ────────────────────────────────────────────────────────────
 
-chrome.runtime.onMessage.addListener(
-  (message: unknown, sender, sendResponse) => {
-    const msg = message as TContentToSWMessage & { type: string };
+type TSendResponse = (response?: unknown) => void;
+type IExtensionMessageHandler = (msg: IExtensionMessage, sender: chrome.runtime.MessageSender) => Promise<unknown>;
 
-    switch (msg.type) {
-      case 'GET_SCRIPTS_FOR_URL':
-        handleGetScriptsForURL(msg as { type: 'GET_SCRIPTS_FOR_URL'; url: string }, sender)
-          .then(sendResponse)
-          .catch(err => sendResponse({ error: String(err) }));
-        return true;
+interface IExtensionMessage {
+  type: string;
+  url?: string;
+  mode?: TViewMode;
+  id?: string;
+  updates?: Partial<IUserScript>;
+}
 
-      case 'GM_CALL':
-        handleGMCallMessage(msg as { type: 'GM_CALL'; requestId: string; scriptId: string; method: string; args: unknown[] })
-          .then(sendResponse)
-          .catch(err => sendResponse({ error: String(err) }));
-        return true;
+const SCRIPT_MESSAGE_TYPES: ReadonlySet<string> = new Set(['GM_CALL', 'SCRIPT_ERROR', 'CONSOLE_LOG']);
 
-      case 'SCRIPT_ERROR':
-        handleScriptError(msg as { type: 'SCRIPT_ERROR'; scriptId: string; error: { message: string; stack?: string } })
-          .then(() => sendResponse({ ok: true }))
-          .catch(console.error);
-        return true;
+tabs.onRemoved.addListener(tabId => {
+  forgetTabInjections(tabId).catch(console.error);
+});
 
-      case 'CONSOLE_LOG':
-        broadcastConsoleEntry(msg as { type: string; scriptId: string; args: unknown[] }).catch(console.error);
-        sendResponse({ ok: true });
-        return false;
+function isScriptMessage(msg: { type: string } | null): msg is TScriptMessage {
+  return msg !== null && SCRIPT_MESSAGE_TYPES.has(msg.type) && typeof (msg as { scriptId?: unknown }).scriptId === 'string';
+}
 
-      case 'SET_VIEW_MODE':
-        setViewMode((msg as { type: string; mode: TViewMode }).mode)
-          .then(() => sendResponse({ ok: true }))
-          .catch(err => sendResponse({ error: String(err) }));
-        return true;
+// Copies only the expected fields: the error object comes from script code and is stored in sf_scripts.
+function toScriptError(error: { message?: unknown; stack?: unknown } | undefined): { message: string; stack?: string } {
+  const stack = typeof error?.stack === 'string' ? error.stack : undefined;
+  return { message: String(error?.message ?? 'Unknown error'), stack };
+}
 
-      case 'GET_VIEW_MODE':
-        sendResponse({ mode: cachedViewMode });
-        return false;
+// Every script message is checked against its sender first, so pages cannot forge errors or console output.
+async function routeScriptMessage(
+  msg: TScriptMessage,
+  sender: IUserScriptMessageSender,
+  world: TInjectionWorld
+): Promise<unknown> {
+  if (msg.type === 'GM_CALL') return dispatchGMCall(msg, sender, world);
 
-      case 'GET_ALL_SCRIPTS':
-        getAllScripts()
-          .then(scripts => sendResponse({ scripts }))
-          .catch(err => sendResponse({ error: String(err) }));
-        return true;
+  const rejection = await verifyScriptSender(msg, sender, world);
+  if (rejection) return { error: rejection };
+  if (msg.type === 'SCRIPT_ERROR') await setScriptError(msg.scriptId, toScriptError(msg.error));
+  else await broadcastConsoleEntry(msg);
+  return { ok: true };
+}
 
-      case 'UPDATE_SCRIPT': {
-        const { id, updates } = msg as { type: string; id: string; updates: Partial<IUserScript> };
-        updateScript(id, updates)
-          .then(script => sendResponse({ script }))
-          .catch(err => sendResponse({ error: String(err) }));
-        return true;
-      }
+// Messages a running user script sends; `world` is the channel they arrived on.
+function handleScriptMessage(
+  msg: { type: string } | null,
+  sender: IUserScriptMessageSender,
+  sendResponse: TSendResponse,
+  world: TInjectionWorld
+): boolean {
+  if (!isScriptMessage(msg)) return false;
+  routeScriptMessage(msg, sender, world)
+    .then(sendResponse)
+    .catch(err => sendResponse({ error: String(err) }));
+  return true;
+}
 
-      default:
-        return false;
-    }
-  }
+runtime.onUserScriptMessage.addListener((message, sender, sendResponse) =>
+  handleScriptMessage(message as { type: string } | null, sender, sendResponse, 'USER_SCRIPT')
 );
 
+const EXTENSION_MESSAGE_HANDLERS: Record<string, IExtensionMessageHandler> = {
+  GET_SCRIPTS_FOR_URL: (msg, sender) => handleGetScriptsForURL(msg.url ?? '', sender),
+  SET_VIEW_MODE: async msg => {
+    await setViewMode(msg.mode ?? 'popup');
+    return { ok: true };
+  },
+  GET_VIEW_MODE: async () => ({ mode: cachedViewMode }),
+  GET_ALL_SCRIPTS: async () => ({ scripts: await getAllScripts() }),
+  UPDATE_SCRIPT: async msg => ({ script: await updateScript(msg.id ?? '', msg.updates ?? {}) }),
+};
+
+runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+  const msg = message as IExtensionMessage | null;
+  const handler = msg && Object.hasOwn(EXTENSION_MESSAGE_HANDLERS, msg.type) ? EXTENSION_MESSAGE_HANDLERS[msg.type] : undefined;
+  // Script messages here come through the page postMessage bridge (MAIN-world fallback).
+  if (!msg || !handler) return handleScriptMessage(msg, sender, sendResponse, 'MAIN');
+  handler(msg, sender)
+    .then(sendResponse)
+    .catch(err => sendResponse({ error: String(err) }));
+  return true;
+});
+
 async function handleGetScriptsForURL(
-  msg: { url: string },
+  url: string,
   sender: chrome.runtime.MessageSender
 ): Promise<{ scripts: IUserScript[] }> {
   const tabId = sender.tab?.id;
@@ -131,50 +158,33 @@ async function handleGetScriptsForURL(
 
   const allScripts = await getAllScripts();
   const matching = allScripts.filter(
-    s => s.enabled && urlMatchesScript(msg.url, s.matchPatterns, s.excludePatterns)
+    s => s.enabled && urlMatchesScript(url, s.matchPatterns, s.excludePatterns)
   );
+  const world = selectInjectionWorld();
 
   for (const script of matching) {
-    try {
-      await injectScript(tabId, script);
-    } catch (err) {
-      console.error(`[ScriptFlow] Failed to inject "${script.name}":`, err);
-      await setScriptError(script.id, {
-        message: err instanceof Error ? err.message : String(err),
-        stack: err instanceof Error ? err.stack : undefined,
-      });
-    }
+    await injectMatchingScript({ tabId, documentId: sender.documentId }, script, world);
   }
 
   return { scripts: matching };
 }
 
-async function handleGMCallMessage(msg: {
-  requestId: string;
-  scriptId: string;
-  method: string;
-  args: unknown[];
-}): Promise<{ requestId: string; result?: unknown; error?: string }> {
+async function injectMatchingScript(
+  target: IInjectionTarget,
+  script: IUserScript,
+  world: TInjectionWorld
+): Promise<void> {
   try {
-    const result = await handleGMCall(
-      msg.method as import('../shared/types').TGrantType,
-      msg.args,
-      msg.scriptId
-    );
-    return { requestId: msg.requestId, result };
+    // Recorded first: the script can make GM calls before the injection promise settles.
+    if (target.documentId) await trackInjection(target.tabId, target.documentId, script.id, world);
+    await injectScript(target, script, world);
   } catch (err) {
-    return {
-      requestId: msg.requestId,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    console.error(`[ScriptFlow] Failed to inject "${script.name}":`, err);
+    await setScriptError(script.id, {
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    });
   }
-}
-
-async function handleScriptError(msg: {
-  scriptId: string;
-  error: { message: string; stack?: string };
-}): Promise<void> {
-  await setScriptError(msg.scriptId, msg.error);
 }
 
 async function broadcastConsoleEntry(msg: { scriptId: string; args: unknown[] }): Promise<void> {

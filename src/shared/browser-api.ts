@@ -41,6 +41,20 @@ export const storage = {
         )
       ),
   },
+  session: {
+    get: (keys?: string | string[] | null): Promise<Record<string, unknown>> =>
+      new Promise((resolve, reject) =>
+        chrome.storage.session.get(keys ?? null, result =>
+          chrome.runtime.lastError ? reject(chrome.runtime.lastError) : resolve(result)
+        )
+      ),
+    set: (items: Record<string, unknown>): Promise<void> =>
+      new Promise((resolve, reject) =>
+        chrome.storage.session.set(items, () =>
+          chrome.runtime.lastError ? reject(chrome.runtime.lastError) : resolve()
+        )
+      ),
+  },
   onChanged: {
     addListener: (
       callback: (changes: Record<string, chrome.storage.StorageChange>, area: string) => void
@@ -50,6 +64,11 @@ export const storage = {
     ) => chrome.storage.onChanged.removeListener(callback),
   },
 };
+
+/** userScriptWorldId is newer than @types/chrome; Firefox sets it, Chromium's runtime API does not define it. */
+export interface IUserScriptMessageSender extends chrome.runtime.MessageSender {
+  userScriptWorldId?: string;
+}
 
 export const runtime = {
   sendMessage: <T = unknown>(message: unknown): Promise<T> =>
@@ -71,7 +90,18 @@ export const runtime = {
       ) => boolean | void
     ) => chrome.runtime.onMessage.addListener(callback),
   },
+  // Messages from the USER_SCRIPT world (needs configureWorld({ messaging: true })); pages cannot send these.
+  onUserScriptMessage: {
+    addListener: (
+      callback: (
+        message: unknown,
+        sender: IUserScriptMessageSender,
+        sendResponse: (response?: unknown) => void
+      ) => boolean | void
+    ) => chrome.runtime.onUserScriptMessage?.addListener(callback),
+  },
   getURL: (path: string) => chrome.runtime.getURL(path),
+  getVersion: (): string => chrome.runtime.getManifest().version,
   id: chrome.runtime.id,
 };
 
@@ -106,6 +136,10 @@ export const tabs = {
     removeListener: (callback: (info: chrome.tabs.TabActiveInfo) => void) =>
       chrome.tabs.onActivated.removeListener(callback),
   },
+  onRemoved: {
+    addListener: (callback: (tabId: number) => void) =>
+      chrome.tabs.onRemoved.addListener(callback),
+  },
   onUpdated: {
     addListener: (callback: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void) =>
       chrome.tabs.onUpdated.addListener(callback),
@@ -116,22 +150,31 @@ export const tabs = {
 
 export const scripting = {
   // TODO: chrome.scripting not yet normalized by webextension-polyfill; update when porting
-  executeScript: (injection: chrome.scripting.ScriptInjection<unknown[], unknown>) =>
+  executeScript: <TArgs extends unknown[]>(injection: chrome.scripting.ScriptInjection<TArgs, unknown>) =>
     chrome.scripting.executeScript(injection),
 };
 
 interface IUserScriptInjection {
-  target: { tabId: number };
+  target: { tabId: number; documentIds?: string[] };
   world: 'USER_SCRIPT';
+  worldId?: string;
   js: Array<{ code: string }>;
+}
+
+export interface IUserScriptWorldProperties {
+  worldId?: string;
+  messaging?: boolean;
 }
 
 interface IUserScriptsExecuteApi {
   execute: (injection: IUserScriptInjection) => Promise<Array<{ error?: string }>>;
+  configureWorld: (properties: IUserScriptWorldProperties) => Promise<void>;
+  getWorldConfigurations: () => Promise<IUserScriptWorldProperties[]>;
+  resetWorldConfiguration: (worldId?: string) => Promise<void>;
 }
 
 // chrome.userScripts is undefined (or throws on access) until the user turns on
-// "Allow User Scripts" for the extension; execute() needs Chrome 135+.
+// "Allow User Scripts" for the extension; execute() needs Chrome 135+, worldId Chrome 133+.
 function getUserScriptsApi(): IUserScriptsExecuteApi | null {
   try {
     const api = chrome.userScripts as unknown as Partial<IUserScriptsExecuteApi> | undefined;
@@ -141,13 +184,21 @@ function getUserScriptsApi(): IUserScriptsExecuteApi | null {
   }
 }
 
+function requireUserScriptsApi(): IUserScriptsExecuteApi {
+  const api = getUserScriptsApi();
+  if (!api) throw new Error('chrome.userScripts is not available');
+  return api;
+}
+
 export const userScripts = {
   isAvailable: (): boolean => getUserScriptsApi() !== null,
-  execute: (injection: IUserScriptInjection) => {
-    const api = getUserScriptsApi();
-    if (!api) return Promise.reject(new Error('chrome.userScripts is not available'));
-    return api.execute(injection);
-  },
+  execute: async (injection: IUserScriptInjection) => requireUserScriptsApi().execute(injection),
+  configureWorld: async (properties: IUserScriptWorldProperties): Promise<void> =>
+    requireUserScriptsApi().configureWorld(properties),
+  getWorldConfigurations: async (): Promise<IUserScriptWorldProperties[]> =>
+    requireUserScriptsApi().getWorldConfigurations(),
+  resetWorldConfiguration: async (worldId: string): Promise<void> =>
+    requireUserScriptsApi().resetWorldConfiguration(worldId),
 };
 
 export const sidePanel = {

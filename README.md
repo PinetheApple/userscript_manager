@@ -68,6 +68,7 @@ Scripts use the standard `==UserScript==` header format:
 // @match        https://example.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @connect      api.example.com
 // ==/UserScript==
 
 (async () => {
@@ -94,6 +95,8 @@ The `==UserScript==` header is managed via the **Metadata** panel in the editor 
 | `GM_info` | Object with `script.name`, `script.version`, `scriptHandler` |
 
 All GM_ methods are Promise-based. Storage is scoped per script.
+
+`// @connect <host>` limits `GM_xmlhttpRequest` to that host and its subdomains (`localhost`, IPs, `self` for the page's host and `*` also work). A script without `@connect` may reach any host. Only `http` and `https` URLs are allowed.
 
 ### Editor shortcuts
 
@@ -129,11 +132,17 @@ When you navigate to a page:
 
 1. The content script (ISOLATED world) sends `GET_SCRIPTS_FOR_URL` to the service worker
 2. The SW filters enabled scripts whose `@match` patterns match the URL
-3. For each matching script, the SW injects two functions into the **MAIN world** via `chrome.scripting.executeScript`:
-   - `installGMPolyfill` — sets up `window.__SF_GM__` with the granted GM_ methods
-   - `runUserScript` — wraps the user's code in a `new Function()` and runs it
-4. GM_ calls are bridged back to the SW via `window.postMessage` → content script → `chrome.runtime.sendMessage`
-5. `console.log` output is relayed to the editor's Console panel via the same bridge
+3. For each matching script, the SW injects one self-contained source into that script's own **USER_SCRIPT world** (`worldId` = script id) via `chrome.userScripts.execute` (or, when user scripts are not allowed, the **MAIN world** via `chrome.scripting.executeScript`):
+   - `installGMPolyfill` — builds the granted GM_ methods and hands them to the script directly (no page-visible global)
+   - `runUserScript` — runs the user's code with those GM_ methods and a console that relays to the editor
+4. GM_ calls reach the SW via `chrome.runtime.sendMessage` from the USER_SCRIPT world, or in the MAIN-world fallback via `window.postMessage` → content script → `chrome.runtime.sendMessage`
+5. `console.log` output is relayed to the editor's Console panel via the same channel
+
+## Security
+
+The service worker only runs a GM_ call for an enabled script that granted that method and matches the calling page.
+
+Turn on **Allow User Scripts** for ScriptFlow in `chrome://extensions/`: each script then runs in its own isolated USER_SCRIPT world and reaches the service worker through `chrome.runtime` messaging, which pages cannot forge. Every message carries a per-script secret that only that script's world holds (and, where the browser reports it, must come from the world named after the script), so one script cannot use another's grants. Scripts that declare `@connect` get no HTTP redirects from `GM_xmlhttpRequest`, since a redirect target would skip the `@connect` check. Without it, ScriptFlow falls back to the page's MAIN world and a `window.postMessage` bridge. That fallback only accepts GM_ calls for scripts injected into the current page, but it cannot isolate a script from the page it runs on: that page can call the script's granted GM_ functions and read what they return.
 
 ## Permissions
 

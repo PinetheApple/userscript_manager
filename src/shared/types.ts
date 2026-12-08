@@ -6,6 +6,9 @@ export type TGrantType =
   | 'GM_xmlhttpRequest'
   | 'GM_addStyle';
 
+// MAIN is the fallback when chrome.userScripts is unavailable.
+export type TInjectionWorld = 'MAIN' | 'USER_SCRIPT';
+
 export type TViewMode = 'popup' | 'sidebar' | 'window';
 
 export type TRunAt = 'document-start' | 'document-end' | 'document-idle';
@@ -27,6 +30,7 @@ export interface IUserScript {
   matchPatterns: string[]; // @match
   excludePatterns: string[]; // @exclude
   grants: TGrantType[];     // @grant
+  connects?: string[];      // @connect; absent on scripts saved before @connect support
   runAt: TRunAt;
   lastError: IScriptError | null;
   createdAt: number;
@@ -56,11 +60,21 @@ export interface IGMXHRResponse {
   finalUrl: string;
 }
 
-// Message discriminated unions — Content Script → Service Worker
+// Message discriminated unions — Content Script / user script → Service Worker.
+// worldToken is the per-script secret a USER_SCRIPT world proves its identity with.
 export type TContentToSWMessage =
   | { type: 'GET_SCRIPTS_FOR_URL'; url: string; tabId: number }
-  | { type: 'GM_CALL'; requestId: string; scriptId: string; method: TGrantType; args: unknown[] }
-  | { type: 'SCRIPT_ERROR'; scriptId: string; error: IScriptError };
+  | { type: 'GM_CALL'; requestId: string; scriptId: string; method: TGrantType; args: unknown[]; worldToken?: string }
+  | { type: 'SCRIPT_ERROR'; scriptId: string; error: IScriptError; worldToken?: string }
+  | { type: 'CONSOLE_LOG'; scriptId: string; args: unknown[]; worldToken?: string };
+
+export type TScriptMessage = Extract<TContentToSWMessage, { type: 'GM_CALL' | 'SCRIPT_ERROR' | 'CONSOLE_LOG' }>;
+
+export interface IGMCallResponse {
+  requestId: string;
+  result?: unknown;
+  error?: string;
+}
 
 // Service Worker → Content Script
 export type TSWToContentMessage =

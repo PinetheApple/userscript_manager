@@ -120,6 +120,36 @@ export const scripting = {
     chrome.scripting.executeScript(injection),
 };
 
+interface IUserScriptInjection {
+  target: { tabId: number };
+  world: 'USER_SCRIPT';
+  js: Array<{ code: string }>;
+}
+
+interface IUserScriptsExecuteApi {
+  execute: (injection: IUserScriptInjection) => Promise<Array<{ error?: string }>>;
+}
+
+// chrome.userScripts is undefined (or throws on access) until the user turns on
+// "Allow User Scripts" for the extension; execute() needs Chrome 135+.
+function getUserScriptsApi(): IUserScriptsExecuteApi | null {
+  try {
+    const api = chrome.userScripts as unknown as Partial<IUserScriptsExecuteApi> | undefined;
+    return typeof api?.execute === 'function' ? (api as IUserScriptsExecuteApi) : null;
+  } catch {
+    return null;
+  }
+}
+
+export const userScripts = {
+  isAvailable: (): boolean => getUserScriptsApi() !== null,
+  execute: (injection: IUserScriptInjection) => {
+    const api = getUserScriptsApi();
+    if (!api) return Promise.reject(new Error('chrome.userScripts is not available'));
+    return api.execute(injection);
+  },
+};
+
 export const sidePanel = {
   // chrome.sidePanel is a Promise-only API (Chrome 116+) — do not wrap in callback
   open: (options: { windowId?: number; tabId?: number }): Promise<void> => {

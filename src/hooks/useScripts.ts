@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { runtime, storage } from '../shared/browser-api';
 import { STORAGE_KEYS, DEFAULT_SCRIPT_TEMPLATE } from '../shared/constants';
-import { parseMetadata } from '../shared/metadata-parser';
+import { parseMetadata, withConnects } from '../shared/metadata-parser';
 import type { IUserScript } from '../shared/types';
+
+function toScriptList(stored: unknown): IUserScript[] {
+  return Array.isArray(stored) ? (stored as IUserScript[]).map(withConnects) : [];
+}
 
 function generateId(): string {
   return `script_${Date.now()}_${Math.random().toString(36).slice(2)}`;
@@ -22,6 +26,7 @@ function scriptFromTemplate(): IUserScript {
     matchPatterns: meta.matchPatterns,
     excludePatterns: meta.excludePatterns,
     grants: meta.grants,
+    connects: meta.connects,
     runAt: meta.runAt,
     lastError: null,
     createdAt: now,
@@ -38,14 +43,18 @@ interface IUseScriptsReturn {
   toggleScript: (id: string, enabled: boolean) => Promise<void>;
 }
 
-export function useScripts(): IUseScriptsReturn {
+async function readStoredScripts(): Promise<IUserScript[]> {
+  const current = await storage.local.get(STORAGE_KEYS.SCRIPTS);
+  return toScriptList(current[STORAGE_KEYS.SCRIPTS]);
+}
+
+function useStoredScripts() {
   const [scripts, setScripts] = useState<IUserScript[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     storage.local.get(STORAGE_KEYS.SCRIPTS).then(result => {
-      const stored = result[STORAGE_KEYS.SCRIPTS];
-      setScripts(Array.isArray(stored) ? (stored as IUserScript[]) : []);
+      setScripts(toScriptList(result[STORAGE_KEYS.SCRIPTS]));
       setLoading(false);
     });
 
@@ -54,14 +63,19 @@ export function useScripts(): IUseScriptsReturn {
       area: string
     ) => {
       if (area === 'local' && STORAGE_KEYS.SCRIPTS in changes) {
-        const newValue = changes[STORAGE_KEYS.SCRIPTS].newValue;
-        setScripts(Array.isArray(newValue) ? (newValue as IUserScript[]) : []);
+        setScripts(toScriptList(changes[STORAGE_KEYS.SCRIPTS].newValue));
       }
     };
 
     storage.onChanged.addListener(listener);
     return () => storage.onChanged.removeListener(listener);
   }, []);
+
+  return { scripts, setScripts, loading };
+}
+
+export function useScripts(): IUseScriptsReturn {
+  const { scripts, setScripts, loading } = useStoredScripts();
 
   const saveScripts = useCallback(async (updated: IUserScript[]) => {
     setScripts(updated);
@@ -82,10 +96,7 @@ export function useScripts(): IUseScriptsReturn {
         }
       : template;
 
-    const current = await storage.local.get(STORAGE_KEYS.SCRIPTS);
-    const existing = Array.isArray(current[STORAGE_KEYS.SCRIPTS])
-      ? (current[STORAGE_KEYS.SCRIPTS] as IUserScript[])
-      : [];
+    const existing = await readStoredScripts();
     await saveScripts([...existing, script]);
     return script;
   }, [saveScripts]);
@@ -94,10 +105,7 @@ export function useScripts(): IUseScriptsReturn {
     id: string,
     updates: Partial<Omit<IUserScript, 'id' | 'createdAt'>>
   ) => {
-    const current = await storage.local.get(STORAGE_KEYS.SCRIPTS);
-    const existing = Array.isArray(current[STORAGE_KEYS.SCRIPTS])
-      ? (current[STORAGE_KEYS.SCRIPTS] as IUserScript[])
-      : [];
+    const existing = await readStoredScripts();
     const updated = existing.map(s =>
       s.id === id ? { ...s, ...updates, updatedAt: Date.now() } : s
     );
@@ -105,10 +113,7 @@ export function useScripts(): IUseScriptsReturn {
   }, [saveScripts]);
 
   const deleteScript = useCallback(async (id: string) => {
-    const current = await storage.local.get(STORAGE_KEYS.SCRIPTS);
-    const existing = Array.isArray(current[STORAGE_KEYS.SCRIPTS])
-      ? (current[STORAGE_KEYS.SCRIPTS] as IUserScript[])
-      : [];
+    const existing = await readStoredScripts();
     await saveScripts(existing.filter(s => s.id !== id));
   }, [saveScripts]);
 

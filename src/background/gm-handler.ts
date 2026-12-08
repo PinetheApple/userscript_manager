@@ -1,14 +1,24 @@
 import { storage } from '../shared/browser-api';
 import { STORAGE_KEYS } from '../shared/constants';
+import { authorizeRequestUrl, redirectPolicyFor } from '../shared/connect-matcher';
 import type { TGrantType, IGMXHRDetails, IGMXHRResponse } from '../shared/types';
 
 type GMArgs = unknown[];
 
+const DEFAULT_XHR_TIMEOUT_MS = 30000;
+export interface IGMCallContext {
+  scriptId: string;
+  connects: string[];
+  /** URL of the frame the call came from; resolves relative URLs and "@connect self". */
+  pageUrl: string | undefined;
+}
+
 export async function handleGMCall(
   method: TGrantType,
   args: GMArgs,
-  scriptId: string
+  context: IGMCallContext
 ): Promise<unknown> {
+  const { scriptId } = context;
   switch (method) {
     case 'GM_getValue':
       return handleGetValue(scriptId, args[0] as string, args[1]);
@@ -19,7 +29,7 @@ export async function handleGMCall(
     case 'GM_listValues':
       return handleListValues(scriptId);
     case 'GM_xmlhttpRequest':
-      return handleXHR(args[0] as IGMXHRDetails);
+      return handleXHR((args[0] ?? {}) as IGMXHRDetails, context);
     default:
       throw new Error(`Unknown GM method: ${method}`);
   }
@@ -57,38 +67,18 @@ async function handleListValues(scriptId: string): Promise<string[]> {
     .map(k => k.slice(prefix.length));
 }
 
-async function handleXHR(details: IGMXHRDetails): Promise<IGMXHRResponse> {
-  const {
-    method = 'GET',
-    url,
-    headers = {},
-    data,
-    timeout = 30000,
-  } = details;
-
+async function handleXHR(details: IGMXHRDetails, context: IGMCallContext): Promise<IGMXHRResponse> {
+  const { connects, pageUrl } = context;
+  const url = authorizeRequestUrl(details.url, connects, pageUrl);
+  const { method = 'GET', headers = {}, data, timeout = DEFAULT_XHR_TIMEOUT_MS } = details;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
 
   try {
-    const response = await fetch(url, {
-      method,
-      headers,
-      body: data ?? undefined,
-      signal: controller.signal,
+    const response = await fetch(url.href, {
+      method, headers, body: data ?? undefined, signal: controller.signal, redirect: redirectPolicyFor(connects),
     });
-
-    const responseText = await response.text();
-    const responseHeaders = Array.from(response.headers.entries())
-      .map(([k, v]) => `${k}: ${v}`)
-      .join('\r\n');
-
-    return {
-      status: response.status,
-      statusText: response.statusText,
-      responseText,
-      responseHeaders,
-      finalUrl: response.url,
-    };
+    return await toXHRResponse(response);
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('GM_xmlhttpRequest timed out');
@@ -97,4 +87,19 @@ async function handleXHR(details: IGMXHRDetails): Promise<IGMXHRResponse> {
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+async function toXHRResponse(response: Response): Promise<IGMXHRResponse> {
+  const responseText = await response.text();
+  const responseHeaders = Array.from(response.headers.entries())
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\r\n');
+
+  return {
+    status: response.status,
+    statusText: response.statusText,
+    responseText,
+    responseHeaders,
+    finalUrl: response.url,
+  };
 }

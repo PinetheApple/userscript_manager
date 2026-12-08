@@ -221,7 +221,8 @@ export function Editor() {
       const meta = script
         ? { name: script.name, description: script.description, version: script.version,
             author: script.author, matchPatterns: script.matchPatterns,
-            excludePatterns: script.excludePatterns, grants: script.grants, runAt: script.runAt }
+            excludePatterns: script.excludePatterns, grants: script.grants,
+            connects: script.connects ?? [], runAt: script.runAt }
         : parseMetadata(body);
       const fullCode = serializeMetadata(meta) + '\n\n' + body;
 

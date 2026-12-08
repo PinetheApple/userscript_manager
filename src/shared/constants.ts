@@ -2,6 +2,8 @@ export const STORAGE_KEYS = {
   SCRIPTS: 'sf_scripts',
   SETTINGS: 'sf_settings',
   GM_STORAGE_PREFIX: 'sf_gm_',
+  INJECTED_SCRIPTS: 'sf_injected_scripts', // chrome.storage.session
+  WORLD_TOKENS: 'sf_world_tokens', // chrome.storage.session
 } as const;
 
 export const MESSAGE_SOURCES = {

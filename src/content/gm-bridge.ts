@@ -8,6 +8,8 @@ import type { TContentToSWMessage } from '../shared/types';
  * The content script runs in ISOLATED world and can't call chrome.runtime
  * from MAIN world, so user scripts postMessage to ISOLATED world, which
  * forwards to the SW and posts the response back.
+ * Only the MAIN-world fallback uses it; the page can forge these messages, so the
+ * SW only honours GM calls from scripts it injected into this document.
  */
 
 export function setupGMBridge(): void {

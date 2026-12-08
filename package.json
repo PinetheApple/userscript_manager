@@ -11,7 +11,8 @@
     "dev": "bun run build.ts --watch",
     "dev:chrome": "bun run build.ts --target chrome --watch",
     "icons": "bun run scripts/generate-icons.ts",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "test": "bun test"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.3",
